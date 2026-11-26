@@ -1,6 +1,5 @@
 package com.example.audioplayer.ui.navigation
 
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -63,9 +62,10 @@ import com.example.audioplayer.util.hasAudioPermission
 import com.example.audioplayer.util.requiredPermissions
 import kotlin.math.roundToInt
 import androidx.compose.material.icons.filled.Menu
-import androidx.compose.foundation.layout.statusBarsPadding
 import com.example.audioplayer.ui.player.ExpandingPlayerHost
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInRoot
 
 object Routes {
     const val HOME = "home"
@@ -93,6 +93,7 @@ fun AppRoot() {
     val playlists by vm.playlists.collectAsState()
 
     var playerOpen by rememberSaveable { mutableStateOf(false) }
+    var miniArtRect by remember { mutableStateOf<Rect?>(null) }
     BackHandler(enabled = playerOpen) { playerOpen = false }
 
     var hasAudio by remember { mutableStateOf(context.hasAudioPermission()) }
@@ -117,7 +118,10 @@ fun AppRoot() {
             bottomBar = {
                 if (!isSearch) {
                     Column {
-                        MiniPlayer(onOpen = { playerOpen = true })
+                        MiniPlayer(
+                            onOpen = { playerOpen = true },
+                            onArtworkBounds = { miniArtRect = it },
+                        )
                         MainBottomBar(
                             selected = currentRoute,
                             onSelect = { navigateTab(navController, it) },
@@ -204,28 +208,13 @@ fun AppRoot() {
             }
         }
 
-        // Полный плеер всплывает снизу и сворачивается свайпом вниз
-        AnimatedVisibility(
-            visible = playerOpen,
-            modifier = Modifier.fillMaxSize(),
-            enter = slideInVertically(tween(300)) { it } + fadeIn(tween(300)),
-            exit = slideOutVertically(tween(250)) { it } + fadeOut(tween(250)),
-        ) {
-            var miniArtRect by remember { mutableStateOf<Rect?>(null) }
-
-// В MiniPlayer, на Modifier обложки:
-// Modifier.onGloballyPositioned { miniArtRect = it.boundsInRoot() }
-
-            ExpandingPlayerHost(
-                open = showPlayer,
-                origin = miniArtRect,
-                onClosed = { showPlayer = false }
-            ) { collapse ->
-                PlayerScreen(
-                    // ...прежние параметры...
-                    onCollapse = collapse
-                )
-            }
+        // Полный плеер раскрывается из обложки мини-плеера и сворачивается обратно
+        ExpandingPlayerHost(
+            open = playerOpen,
+            origin = miniArtRect,
+            onClosed = { playerOpen = false },
+        ) { collapse ->
+            PlayerScreen(onBack = collapse)
         }
     }
 
@@ -292,30 +281,6 @@ private fun MainBottomBar(selected: String?, onSelect: (String) -> Unit) {
 }
 
 @Composable
-private fun FullPlayerOverlay(onClose: () -> Unit) {
-    var dragY by remember { mutableFloatStateOf(0f) }
-    val dragState = rememberDraggableState { delta ->
-        dragY = (dragY + delta).coerceAtLeast(0f)
-    }
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .offset { IntOffset(0, dragY.roundToInt()) }
-            .background(MaterialTheme.colorScheme.background)
-            .draggable(
-                state = dragState,
-                orientation = Orientation.Vertical,
-                onDragStopped = {
-                    if (dragY > 200f) onClose()
-                    dragY = 0f
-                },
-            ),
-    ) {
-        PlayerScreen(onBack = onClose)
-    }
-}
-
-@Composable
 private fun PermissionGate(onRequest: () -> Unit) {
     Column(
         modifier = Modifier
@@ -340,7 +305,7 @@ private fun navigateTab(navController: NavHostController, route: String) {
 
 /** Мини-плеер над нижней панелью. */
 @Composable
-fun MiniPlayer(onOpen: () -> Unit) {
+fun MiniPlayer(onOpen: () -> Unit, onArtworkBounds: (Rect) -> Unit) {
     val context = LocalContext.current
     val player = remember { PlaybackManager.get(context) }
     val state by player.state.collectAsState()
@@ -362,6 +327,7 @@ fun MiniPlayer(onOpen: () -> Unit) {
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
+                        .onGloballyPositioned { onArtworkBounds(it.boundsInRoot()) }
                         .size(44.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(MaterialTheme.colorScheme.surface),

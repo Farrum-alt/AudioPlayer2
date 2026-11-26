@@ -24,13 +24,13 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.consume
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.util.lerp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import androidx.compose.ui.platform.LocalDensity
 
 private val PlayerBg = Color(0xFF0B0C0F)
 
@@ -95,7 +95,8 @@ fun ExpandingPlayerHost(
         val scale = lerp(startScale, 1f, eff)
         val tx = lerp(from.left, 0f, eff)
         val ty = lerp(from.top, 0f, eff) + dragY.value
-        val radius = (1f - eff) * 16.dp.toPx()
+        val density = LocalDensity.current
+        val radius = (1f - eff) * with(density) { 16.dp.toPx() }
         val contentAlpha = lerp(0.25f, 1f, eff)
 
         Box(

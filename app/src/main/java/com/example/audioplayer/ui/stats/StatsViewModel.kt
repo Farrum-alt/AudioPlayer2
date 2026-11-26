@@ -17,31 +17,41 @@ import kotlinx.coroutines.flow.stateIn
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
-import java.time.YearMonth
 import java.time.ZoneId
 
-enum class Period(val title: String) {
-    DAY("За день"),
-    WEEK("За неделю"),
-    MONTH("За месяц"),
-    ALL("За всё время"),
+enum class StatsPeriod(val title: String, val subtitle: String) {
+    WEEK("Неделя", "На этой неделе"),
+    MONTH("Месяц", "В этом месяце"),
+    ALL("Всё время", "За всё время"),
 }
 
-data class TopTrack(
+data class TopTrackStat(
     val title: String,
     val artist: String,
-    val launches: Int,
-    val seconds: Long,
+    val artworkUri: String,
+    val plays: Int,
+)
+
+data class TopArtistStat(
+    val name: String,
+    val artworkUri: String,
+    val plays: Int,
 )
 
 data class StatsUiState(
-    val period: Period = Period.DAY,
-    val month: YearMonth = YearMonth.now(),
+    val period: StatsPeriod = StatsPeriod.WEEK,
     val totalSeconds: Long = 0,
     val sessions: Int = 0,
+    val avgSessionSeconds: Long = 0,
+    val longestSessionSeconds: Long = 0,
     val uniqueTracks: Int = 0,
-    val top: List<TopTrack> = emptyList(),
-    val dailySeconds: List<Long> = emptyList(), // заполняется только для режима «месяц»
+    val uniqueArtists: Int = 0,
+    val uniqueAlbums: Int = 0,
+    val streakDays: Int = 0,
+    val topArtist: TopArtistStat? = null,
+    /** [день недели 0..6, пн = 0][слот суток 0..5, по 4 часа]: число сеансов */
+    val heat: List<List<Int>> = List(7) { List(6) { 0 } },
+    val topTracks: List<TopTrackStat> = emptyList(),
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -50,81 +60,112 @@ class StatsViewModel(app: Application) : AndroidViewModel(app) {
     private val repo = TrackRepository(AppDatabase.get(app))
     private val zone: ZoneId = ZoneId.systemDefault()
 
-    private val period = MutableStateFlow(Period.DAY)
-    private val month = MutableStateFlow(YearMonth.now())
+    private val period = MutableStateFlow(StatsPeriod.WEEK)
+
+    /** Вся история нужна для серии дней подряд, она не зависит от выбранного периода. */
+    private val allSessions = repo.observeSessions(0L, Long.MAX_VALUE)
 
     val state: StateFlow<StatsUiState> =
-        combine(period, month) { p, m -> p to m }
-            .flatMapLatest { (p, m) ->
-                val (from, to) = rangeFor(p, m)
+        period
+            .flatMapLatest { p ->
+                val (from, toMs) = rangeFor(p)
                 combine(
-                    repo.observeSessions(from, to),
+                    repo.observeSessions(from, toMs),
+                    allSessions,
                     repo.observeTracks(),
-                ) { sessions, tracks ->
-                    build(p, m, sessions, tracks.associateBy { it.id })
+                ) { sessions, all, tracks ->
+                    build(p, sessions, all, tracks.associateBy { it.id })
                 }
             }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), StatsUiState())
 
-    fun setPeriod(p: Period) { period.value = p }
-    fun setMonth(ym: YearMonth) { month.value = ym }
-    fun shiftMonth(delta: Long) { month.value = month.value.plusMonths(delta) }
+    fun setPeriod(p: StatsPeriod) {
+        period.value = p
+    }
 
     /** Диапазон [from, to] в миллисекундах по локальной таймзоне. */
-    private fun rangeFor(p: Period, m: YearMonth): Pair<Long, Long> {
+    private fun rangeFor(p: StatsPeriod): Pair<Long, Long> {
+        if (p == StatsPeriod.ALL) return 0L to Long.MAX_VALUE
         val today = LocalDate.now(zone)
-        val (start, end) = when (p) {
-            Period.DAY -> today to today.plusDays(1)
-            Period.WEEK -> {
-                val monday = today.with(DayOfWeek.MONDAY)
-                monday to monday.plusWeeks(1)
-            }
-            Period.MONTH -> m.atDay(1) to m.plusMonths(1).atDay(1)
-            Period.ALL -> return 0L to Long.MAX_VALUE
-        }
+        val start = if (p == StatsPeriod.WEEK) today.with(DayOfWeek.MONDAY) else today.withDayOfMonth(1)
+        val end = if (p == StatsPeriod.WEEK) start.plusWeeks(1) else start.plusMonths(1)
         val from = start.atStartOfDay(zone).toInstant().toEpochMilli()
-        val to = end.atStartOfDay(zone).toInstant().toEpochMilli() - 1
-        return from to to
+        val toMs = end.atStartOfDay(zone).toInstant().toEpochMilli() - 1
+        return from to toMs
     }
 
     private fun build(
-        p: Period,
-        m: YearMonth,
+        p: StatsPeriod,
         sessions: List<PlayHistoryEntity>,
+        all: List<PlayHistoryEntity>,
         tracks: Map<Long, TrackEntity>,
     ): StatsUiState {
         val valid = sessions.filter { it.durationSec > 0 }
+        val durations = valid.map { it.durationSec.toLong() }
 
-        val top = valid.groupBy { it.trackId }
+        val heat = List(7) { IntArray(6) }
+        valid.forEach { s ->
+            val dt = Instant.ofEpochMilli(s.timestamp).atZone(zone)
+            heat[dt.dayOfWeek.value - 1][dt.hour / 4] += 1
+        }
+
+        val topTracks = valid.groupBy { it.trackId }
             .map { (id, list) ->
                 val t = tracks[id]
-                TopTrack(
+                TopTrackStat(
                     title = t?.title ?: "Удалённый трек",
-                    artist = t?.artist ?: "",
-                    launches = list.size,
-                    seconds = list.sumOf { it.durationSec.toLong() },
+                    artist = t?.artist.orEmpty(),
+                    artworkUri = t?.artworkUri.orEmpty(),
+                    plays = list.size,
                 )
             }
-            .sortedByDescending { it.seconds }
+            .sortedByDescending { it.plays }
             .take(10)
 
-        val daily = if (p == Period.MONTH) {
-            val arr = LongArray(m.lengthOfMonth())
-            valid.forEach { s ->
-                val day = Instant.ofEpochMilli(s.timestamp).atZone(zone).dayOfMonth
-                arr[day - 1] += s.durationSec.toLong()
+        val topArtist = valid
+            .groupBy { tracks[it.trackId]?.artist.orEmpty() }
+            .filterKeys { it.isNotBlank() }
+            .maxByOrNull { it.value.size }
+            ?.let { (name, list) ->
+                TopArtistStat(
+                    name = name,
+                    artworkUri = list.firstNotNullOfOrNull { s ->
+                        tracks[s.trackId]?.artworkUri?.takeIf { it.isNotBlank() }
+                    }.orEmpty(),
+                    plays = list.size,
+                )
             }
-            arr.toList()
-        } else emptyList()
 
         return StatsUiState(
             period = p,
-            month = m,
-            totalSeconds = valid.sumOf { it.durationSec.toLong() },
+            totalSeconds = durations.sum(),
             sessions = valid.size,
+            avgSessionSeconds = if (durations.isEmpty()) 0L else durations.average().toLong(),
+            longestSessionSeconds = durations.maxOrNull() ?: 0L,
             uniqueTracks = valid.map { it.trackId }.toSet().size,
-            top = top,
-            dailySeconds = daily,
+            uniqueArtists = valid.mapNotNull { tracks[it.trackId]?.artist }
+                .filter { it.isNotBlank() }.toSet().size,
+            uniqueAlbums = valid.mapNotNull { tracks[it.trackId]?.albumId }
+                .filter { it != 0L }.toSet().size,
+            streakDays = streakDays(all),
+            topArtist = topArtist,
+            heat = heat.map { it.toList() },
+            topTracks = topTracks,
         )
+    }
+
+    /** Сколько дней подряд есть прослушивания. Если сегодня ещё ничего не слушали, считаем от вчера. */
+    private fun streakDays(all: List<PlayHistoryEntity>): Int {
+        val days = all.filter { it.durationSec > 0 }
+            .map { Instant.ofEpochMilli(it.timestamp).atZone(zone).toLocalDate() }
+            .toSet()
+        var day = LocalDate.now(zone)
+        if (day !in days) day = day.minusDays(1)
+        var count = 0
+        while (day in days) {
+            count++
+            day = day.minusDays(1)
+        }
+        return count
     }
 }
